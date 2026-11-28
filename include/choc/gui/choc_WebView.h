@@ -130,6 +130,10 @@ public:
         /// otherwise wouldn't work by default. This lets you turn that off if you
         /// need to.
         bool enableDefaultClipboardKeyShortcutsInSafari = true;
+
+        /// Optional platform-specific user data folder (used by WebView2 on Windows).
+        /// Leave blank to use a default per-executable folder.
+        std::string userDataFolder;
     };
 
     /// Creates a WebView with default options
@@ -1204,25 +1208,53 @@ struct WebView::Pimpl
 
         SetWindowLongPtr (hwnd, GWLP_USERDATA, (LONG_PTR) this);
 
-        if (createEmbeddedWebView())
-        {
-            resizeContentToFit();
-            // coreWebViewController->MoveFocus (COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-        }
+        createEmbeddedWebView();
     }
 
     ~Pimpl()
     {
+        closeWebView();
+        hwnd.reset();
+    }
+
+    void closeWebView()
+    {
         deletionChecker->deleted = true;
+        webviewInitialising.store (false, std::memory_order_release);
+        pendingInitScripts.clear();
+        pendingScripts.clear();
+        pendingURL.reset();
+
+        if (hwnd.hwnd != nullptr && IsWindow (hwnd.hwnd))
+            SetWindowLongPtr (hwnd.hwnd, GWLP_USERDATA, 0);
 
         if (coreWebView != nullptr)
         {
+            if (hasWebMessageToken)
+            {
+                coreWebView->remove_WebMessageReceived (webMessageToken);
+                hasWebMessageToken = false;
+            }
+
+            if (hasPermissionToken)
+            {
+                coreWebView->remove_PermissionRequested (permissionToken);
+                hasPermissionToken = false;
+            }
+
+            if (hasWebResourceToken)
+            {
+                coreWebView->remove_WebResourceRequested (webResourceToken);
+                hasWebResourceToken = false;
+            }
+
             coreWebView->Release();
             coreWebView = nullptr;
         }
 
         if (coreWebViewController != nullptr)
         {
+            coreWebViewController->Close();
             coreWebViewController->Release();
             coreWebViewController = nullptr;
         }
@@ -1232,36 +1264,61 @@ struct WebView::Pimpl
             coreWebViewEnvironment->Release();
             coreWebViewEnvironment = nullptr;
         }
-
-        hwnd.reset();
     }
 
     static constexpr const char* postMessageFn = "window.chrome.webview.postMessage";
 
-    bool loadedOK() const           { return coreWebView != nullptr; }
+    bool loadedOK() const           { return coreWebView != nullptr || webviewInitialising.load (std::memory_order_acquire); }
     void* getViewHandle() const     { return (void*) hwnd.hwnd; }
 
     std::shared_ptr<DeletionChecker> deletionChecker { std::make_shared<DeletionChecker>() };
 
     bool navigate (const std::string& url)
     {
-        if (url.empty())
-            return navigate (defaultURI);
+        const auto& target = url.empty() ? defaultURI : url;
 
-        CHOC_ASSERT (coreWebView != nullptr);
-        return coreWebView->Navigate (createUTF16StringFromUTF8 (url).c_str()) == S_OK;
+        if (coreWebView == nullptr)
+        {
+            if (webviewInitialising.load (std::memory_order_acquire))
+            {
+                pendingURL = target;
+                return true;
+            }
+
+            return false;
+        }
+
+        return coreWebView->Navigate (createUTF16StringFromUTF8 (target).c_str()) == S_OK;
     }
 
     bool addInitScript (const std::string& script)
     {
-        CHOC_ASSERT (coreWebView != nullptr);
+        if (coreWebView == nullptr)
+        {
+            if (webviewInitialising.load (std::memory_order_acquire))
+            {
+                pendingInitScripts.push_back (script);
+                return true;
+            }
+
+            return false;
+        }
+
         return coreWebView->AddScriptToExecuteOnDocumentCreated (createUTF16StringFromUTF8 (script).c_str(), nullptr) == S_OK;
     }
 
     bool evaluateJavascript (const std::string& script, CompletionHandler&& ch)
     {
         if (coreWebView == nullptr)
+        {
+            if (webviewInitialising.load (std::memory_order_acquire))
+            {
+                pendingScripts.emplace_back (script, std::move (ch));
+                return true;
+            }
+
             return false;
+        }
 
         COMPtr<ExecuteScriptCompletedCallback> callback (ch ? new ExecuteScriptCompletedCallback (std::move (ch))
                                                             : nullptr);
@@ -1271,10 +1328,8 @@ struct WebView::Pimpl
 
     bool setHTML (const std::string& html)
     {
-        CHOC_ASSERT (coreWebView != nullptr);
         pageHTML = { html, "text/html" };
-        navigate (setHTMLURI);
-        return true;
+        return navigate (setHTMLURI);
     }
 
     void addKeyListener(KeyListener* l) {
@@ -1334,91 +1389,81 @@ private:
     static LRESULT wndProc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
         if (msg == WM_SIZE)
-            if (auto w = getPimpl (h))
+        {
+            if (auto* w = getPimpl (h))
                 w->resizeContentToFit();
-
-        if (msg == WM_SHOWWINDOW)
-            if (auto w = getPimpl (h); w->coreWebViewController != nullptr)
+        }
+        else if (msg == WM_WINDOWPOSCHANGED)
+        {
+            if (auto* w = getPimpl (h))
+                w->syncControllerToWindow();
+        }
+        else if (msg == WM_MOVE)
+        {
+            if (auto* w = getPimpl (h); w != nullptr && w->coreWebViewController != nullptr)
+                w->coreWebViewController->NotifyParentWindowPositionChanged();
+        }
+        else if (msg == WM_SHOWWINDOW)
+        {
+            if (auto* w = getPimpl (h); w != nullptr && w->coreWebViewController != nullptr)
+            {
                 w->coreWebViewController->put_IsVisible (wp != 0);
+                if (wp != 0)
+                    w->resizeContentToFit();
+            }
+        }
+        else if (msg == WM_DESTROY)
+        {
+            if (auto* w = getPimpl (h))
+            {
+                w->closeWebView();
+                w->hwnd.hwnd = {};
+            }
+        }
 
         return DefWindowProcW (h, msg, wp, lp);
     }
 
     void resizeContentToFit()
     {
-        if (coreWebViewController != nullptr)
+        if (coreWebViewController != nullptr && hwnd.hwnd != nullptr)
         {
-            RECT r;
-            GetWindowRect (hwnd, &r);
-            r.right -= r.left; r.bottom -= r.top;
-            r.left = r.top = 0;
+            RECT r {};
+            GetClientRect (hwnd, &r);
             coreWebViewController->put_Bounds (r);
         }
+    }
+
+    void syncControllerToWindow()
+    {
+        if (coreWebViewController != nullptr && hwnd.hwnd != nullptr)
+        {
+            resizeContentToFit();
+            coreWebViewController->put_IsVisible (IsWindowVisible (hwnd.hwnd) ? TRUE : FALSE);
+            coreWebViewController->NotifyParentWindowPositionChanged();
+        }
+    }
+
+    void finishInitialising()
+    {
+        webviewInitialising.store (false, std::memory_order_release);
     }
 
     bool createEmbeddedWebView()
     {
         if (auto userDataFolder = getUserDataFolder(); ! userDataFolder.empty())
         {
-            COMPtr<EventHandler> handler (new EventHandler (*this));
-            webviewInitialising.test_and_set();
+            COMPtr<EventHandler> handler (new EventHandler (*this, deletionChecker));
 
             if (auto createCoreWebView2EnvironmentWithOptions = (decltype(&CreateCoreWebView2EnvironmentWithOptions))
                                                                    webviewDLL.findFunction ("CreateCoreWebView2EnvironmentWithOptions"))
             {
-                if (createCoreWebView2EnvironmentWithOptions (nullptr, userDataFolder.c_str(), nullptr, handler) == S_OK)
-                {
-                    MSG msg;
-                    auto timeoutTimer = SetTimer ({}, {}, 6000, {});
+                webviewInitialising.store (true, std::memory_order_release);
 
-                    while (webviewInitialising.test_and_set() && GetMessage (std::addressof (msg), nullptr, 0, 0))
-                    {
-                        TranslateMessage (std::addressof (msg));
-                        DispatchMessage (std::addressof (msg));
-
-                        if (msg.message == WM_TIMER && msg.hwnd == nullptr && msg.wParam == timeoutTimer)
-                            break;
-                    }
-
-                    KillTimer ({}, timeoutTimer);
-
-                    if (coreWebView == nullptr)
-                        return false;
-
-                    const auto wildcardFilter = createUTF16StringFromUTF8 (defaultURI + "*");
-                    coreWebView->AddWebResourceRequestedFilter (wildcardFilter.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-
-                    EventRegistrationToken token;
-                    coreWebView->add_WebResourceRequested (handler, std::addressof (token));
-
-                    if (options.fetchResource)
-                        navigate ({});
-
-                    ICoreWebView2Settings* settings = nullptr;
-
-                    if (coreWebView->get_Settings (std::addressof (settings)) == S_OK
-                         && settings != nullptr)
-                    {
-                        settings->put_AreDevToolsEnabled (options.enableDebugMode);
-
-                        if (! options.customUserAgent.empty())
-                        {
-                            ICoreWebView2Settings2* settings2 = nullptr;
-
-                            // This palaver is needed because __uuidof doesn't work in MINGW
-                            auto guid = IID { 0xee9a0f68, 0xf46c, 0x4e32, { 0xac, 0x23, 0xef, 0x8c, 0xac, 0x22, 0x4d, 0x2a } };
-
-                            if (settings->QueryInterface (guid, (void**) std::addressof (settings2)) == S_OK
-                                 && settings2 != nullptr)
-                            {
-                                auto agent = createUTF16StringFromUTF8 (options.customUserAgent);
-                                settings2->put_UserAgent (agent.c_str());
-                            }
-                        }
-                    }
-
+                if (SUCCEEDED (createCoreWebView2EnvironmentWithOptions (nullptr, userDataFolder.c_str(), nullptr, handler)))
                     return true;
-                }
+
+                webviewInitialising.store (false, std::memory_order_release);
             }
         }
 
@@ -1435,7 +1480,7 @@ private:
         return true;
     }
 
-    void webviewCreated (ICoreWebView2Controller* controller, ICoreWebView2* view)
+    void webviewCreated (ICoreWebView2Controller* controller, ICoreWebView2* view, ICoreWebView2WebResourceRequestedEventHandler* resourceHandler)
     {
         if (controller != nullptr && view != nullptr)
         {
@@ -1456,9 +1501,64 @@ private:
                     controller2->Release();
                 }
             }
+
+            const auto wildcardFilter = createUTF16StringFromUTF8 (defaultURI + "*");
+            coreWebView->AddWebResourceRequestedFilter (wildcardFilter.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+
+            if (resourceHandler != nullptr
+                 && coreWebView->add_WebResourceRequested (resourceHandler, std::addressof (webResourceToken)) == S_OK)
+                hasWebResourceToken = true;
+
+            ICoreWebView2Settings* settings = nullptr;
+
+            if (coreWebView->get_Settings (std::addressof (settings)) == S_OK
+                 && settings != nullptr)
+            {
+                settings->put_AreDevToolsEnabled (options.enableDebugMode);
+
+                if (! options.customUserAgent.empty())
+                {
+                    ICoreWebView2Settings2* settings2 = nullptr;
+
+                    // This palaver is needed because __uuidof doesn't work in MINGW
+                    auto guid = IID { 0xee9a0f68, 0xf46c, 0x4e32, { 0xac, 0x23, 0xef, 0x8c, 0xac, 0x22, 0x4d, 0x2a } };
+
+                    if (settings->QueryInterface (guid, (void**) std::addressof (settings2)) == S_OK
+                         && settings2 != nullptr)
+                    {
+                        auto agent = createUTF16StringFromUTF8 (options.customUserAgent);
+                        settings2->put_UserAgent (agent.c_str());
+                        settings2->Release();
+                    }
+                }
+
+                settings->Release();
+            }
+
+            finishInitialising();
+            syncControllerToWindow();
+
+            auto initScripts = std::move (pendingInitScripts);
+            pendingInitScripts.clear();
+            for (const auto& script : initScripts)
+                addInitScript (script);
+
+            auto targetURL = std::move (pendingURL);
+            pendingURL.reset();
+            if (targetURL.has_value())
+                navigate (*targetURL);
+            else if (options.fetchResource)
+                navigate ({});
+
+            auto scripts = std::move (pendingScripts);
+            pendingScripts.clear();
+            for (auto& [script, cb] : scripts)
+                evaluateJavascript (script, std::move (cb));
+
+            return;
         }
 
-        webviewInitialising.clear();
+        finishInitialising();
     }
 
     std::optional<WebView::Options::Resource> fetchResourceOrPageHTML (const std::string& uri)
@@ -1569,49 +1669,113 @@ private:
                            public ICoreWebView2PermissionRequestedEventHandler,
                            public ICoreWebView2WebResourceRequestedEventHandler
     {
-        EventHandler (Pimpl& p) : ownerPimpl (p) {}
+        EventHandler (Pimpl& p, std::shared_ptr<DeletionChecker> dc)
+            : ownerPimpl (p), deletionChecker (std::move (dc)) {}
         EventHandler (const EventHandler&) = delete;
         EventHandler (EventHandler&&) = delete;
         EventHandler& operator= (const EventHandler&) = delete;
         EventHandler& operator= (EventHandler&&) = delete;
         virtual ~EventHandler() {}
 
-        HRESULT STDMETHODCALLTYPE QueryInterface (REFIID, LPVOID*) override   { return E_NOINTERFACE; }
-        ULONG STDMETHODCALLTYPE AddRef() override     { return ++refCount; }
-        ULONG STDMETHODCALLTYPE Release() override    { auto newCount = --refCount; if (newCount == 0) delete this; return newCount; }
-
-        HRESULT STDMETHODCALLTYPE Invoke (HRESULT, ICoreWebView2Environment* env) override
+        HRESULT STDMETHODCALLTYPE QueryInterface (REFIID refID, LPVOID* result) override
         {
-            if (env == nullptr)
-                return E_FAIL;
+            if (result == nullptr)
+                return E_POINTER;
 
-            if (! ownerPimpl.environmentCreated (env))
-                return E_FAIL;
+            if (refID == IID_IUnknown
+                 || refID == IID { 0x4e8a3389, 0xc9d8, 0x4bd2, { 0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d } })
+                *result = static_cast<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*> (this);
+            else if (refID == IID { 0x6c4819f3, 0xc9b7, 0x4260, { 0x81, 0x27, 0xc9, 0xf5, 0xbd, 0xe7, 0xf6, 0x8c } })
+                *result = static_cast<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*> (this);
+            else if (refID == IID { 0x57213f19, 0x00e6, 0x49fa, { 0x8e, 0x07, 0x89, 0x8e, 0xa0, 0x1e, 0xcb, 0xd2 } })
+                *result = static_cast<ICoreWebView2WebMessageReceivedEventHandler*> (this);
+            else if (refID == IID { 0x15e1c6a3, 0xc72a, 0x4df3, { 0x91, 0xd7, 0xd0, 0x97, 0xfb, 0xec, 0x6b, 0xfd } })
+                *result = static_cast<ICoreWebView2PermissionRequestedEventHandler*> (this);
+            else if (refID == IID { 0xab00b74c, 0x15f1, 0x4646, { 0x80, 0xe8, 0xe7, 0x63, 0x41, 0xd2, 0x5d, 0x71 } })
+                *result = static_cast<ICoreWebView2WebResourceRequestedEventHandler*> (this);
+            else
+            {
+                *result = nullptr;
+                return E_NOINTERFACE;
+            }
 
-            env->CreateCoreWebView2Controller (ownerPimpl.hwnd, this);
+            AddRef();
             return S_OK;
         }
 
-        HRESULT STDMETHODCALLTYPE Invoke (HRESULT, ICoreWebView2Controller* controller) override
+        ULONG STDMETHODCALLTYPE AddRef() override     { return ++refCount; }
+        ULONG STDMETHODCALLTYPE Release() override    { auto newCount = --refCount; if (newCount == 0) delete this; return newCount; }
+
+        HRESULT STDMETHODCALLTYPE Invoke (HRESULT hr, ICoreWebView2Environment* env) override
         {
-            if (controller == nullptr)
+            if (deletionChecker->deleted)
+                return S_OK;
+
+            if (FAILED (hr) || env == nullptr || ownerPimpl.hwnd.hwnd == nullptr || ! IsWindow (ownerPimpl.hwnd.hwnd))
+            {
+                ownerPimpl.finishInitialising();
                 return E_FAIL;
+            }
+
+            if (! ownerPimpl.environmentCreated (env))
+            {
+                ownerPimpl.finishInitialising();
+                return E_FAIL;
+            }
+
+            const auto controllerHr = env->CreateCoreWebView2Controller (ownerPimpl.hwnd, this);
+
+            if (FAILED (controllerHr))
+            {
+                ownerPimpl.finishInitialising();
+                return controllerHr;
+            }
+
+            return S_OK;
+        }
+
+        HRESULT STDMETHODCALLTYPE Invoke (HRESULT hr, ICoreWebView2Controller* controller) override
+        {
+            if (deletionChecker->deleted)
+            {
+                if (controller != nullptr)
+                    controller->Close();
+
+                return S_OK;
+            }
+
+            if (FAILED (hr) || controller == nullptr)
+            {
+                ownerPimpl.finishInitialising();
+                return E_FAIL;
+            }
 
             ICoreWebView2* view = {};
             controller->get_CoreWebView2 (std::addressof (view));
 
             if (view == nullptr)
+            {
+                controller->Close();
+                ownerPimpl.finishInitialising();
                 return E_FAIL;
+            }
 
-            EventRegistrationToken token;
-            view->add_WebMessageReceived (this, std::addressof (token));
-            view->add_PermissionRequested (this, std::addressof (token));
-            ownerPimpl.webviewCreated (controller, view);
+            if (view->add_WebMessageReceived (this, std::addressof (ownerPimpl.webMessageToken)) == S_OK)
+                ownerPimpl.hasWebMessageToken = true;
+
+            if (view->add_PermissionRequested (this, std::addressof (ownerPimpl.permissionToken)) == S_OK)
+                ownerPimpl.hasPermissionToken = true;
+
+            ownerPimpl.webviewCreated (controller, view, this);
+            view->Release();
             return S_OK;
         }
 
         HRESULT STDMETHODCALLTYPE Invoke (ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) override
         {
+            if (deletionChecker->deleted)
+                return S_OK;
+
             if (sender == nullptr || args == nullptr)
                 return E_FAIL;
 
@@ -1621,13 +1785,19 @@ private:
 
             auto messageString = createUTF8FromUTF16 (std::wstring (message));
             ownerPimpl.owner.invokeBinding (messageString);
-            sender->PostWebMessageAsString (message);
+
+            if (! deletionChecker->deleted)
+                sender->PostWebMessageAsString (message);
+
             CoTaskMemFree (message);
             return S_OK;
         }
 
         HRESULT STDMETHODCALLTYPE Invoke (ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) override
         {
+            if (deletionChecker->deleted)
+                return S_OK;
+
             if (args == nullptr)
                 return E_FAIL;
 
@@ -1642,6 +1812,9 @@ private:
 
         HRESULT STDMETHODCALLTYPE Invoke (ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) override
         {
+            if (deletionChecker->deleted)
+                return S_OK;
+
             if (args == nullptr)
                 return E_FAIL;
 
@@ -1649,6 +1822,7 @@ private:
         }
 
         Pimpl& ownerPimpl;
+        std::shared_ptr<DeletionChecker> deletionChecker;
         std::atomic<ULONG> refCount { 0 };
     };
 
@@ -1708,11 +1882,23 @@ private:
     ICoreWebView2Environment* coreWebViewEnvironment = nullptr;
     ICoreWebView2* coreWebView = nullptr;
     ICoreWebView2Controller* coreWebViewController = nullptr;
-    std::atomic_flag webviewInitialising = ATOMIC_FLAG_INIT;
+    EventRegistrationToken webMessageToken {};
+    EventRegistrationToken permissionToken {};
+    EventRegistrationToken webResourceToken {};
+    bool hasWebMessageToken = false;
+    bool hasPermissionToken = false;
+    bool hasWebResourceToken = false;
+    std::atomic<bool> webviewInitialising { false };
+    std::vector<std::string> pendingInitScripts;
+    std::vector<std::pair<std::string, CompletionHandler>> pendingScripts;
+    std::optional<std::string> pendingURL;
 
     //==============================================================================
-    static std::wstring getUserDataFolder()
+    std::wstring getUserDataFolder() const
     {
+        if (! options.userDataFolder.empty())
+            return createUTF16StringFromUTF8 (options.userDataFolder);
+
         wchar_t currentExePath[MAX_PATH] = {};
         wchar_t dataPath[MAX_PATH] = {};
 
@@ -1723,7 +1909,8 @@ private:
         if (lastSlash != std::wstring::npos)
             currentExeName = currentExeName.substr (lastSlash + 1);
 
-        if (SHGetFolderPathW (nullptr, CSIDL_APPDATA, nullptr, 0, dataPath) == S_OK)
+        if (SHGetFolderPathW (nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, dataPath) == S_OK
+             || SHGetFolderPathW (nullptr, CSIDL_APPDATA, nullptr, 0, dataPath) == S_OK)
         {
             auto path = std::wstring (dataPath);
 

@@ -437,6 +437,7 @@ struct DesktopWindow::Pimpl
 #undef  NOMINMAX
 #define NOMINMAX
 #define Rectangle Rectangle_renamed_to_avoid_name_collisions
+#include <atomic>
 #include <windows.h>
 #undef Rectangle
 
@@ -486,7 +487,9 @@ struct WindowClass
 {
     WindowClass (std::wstring name, WNDPROC wndProc)
     {
-        name += std::to_wstring (static_cast<uint32_t> (GetTickCount()));
+        static std::atomic<uint64_t> counter { 0 };
+        name += L"_" + std::to_wstring (reinterpret_cast<uintptr_t> (this))
+              + L"_" + std::to_wstring (++counter);
 
         moduleHandle = GetModuleHandle (nullptr);
         auto icon = (HICON) LoadImage (moduleHandle, IDI_APPLICATION, IMAGE_ICON,
@@ -510,11 +513,15 @@ struct WindowClass
 
     ~WindowClass()
     {
-        UnregisterClassW (classAtom, moduleHandle);
+        if (classAtom != nullptr)
+            UnregisterClassW (classAtom, moduleHandle);
     }
 
     HWNDHolder createWindow (DWORD style, int w, int h, void* userData)
     {
+        if (classAtom == nullptr)
+            return {};
+
         if (auto hwnd = CreateWindowW (classAtom, L"", style, CW_USEDEFAULT, CW_USEDEFAULT,
                                        w, h, nullptr, nullptr, moduleHandle, nullptr))
         {
